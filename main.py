@@ -25,9 +25,9 @@ import typing
 MOVES = ["up", "down", "left", "right"]
 
 # ---------------------------------------------------------------- tunables
-TIME_FRACTION = 0.60      # max share of the game's timeout we allow ourselves
-SAFETY_MS = 60            # always keep this much slack for the network/server
-MIN_BUDGET_MS = 60        # never think less than this
+TIME_FRACTION = 0.40      # max share of the game's timeout we allow ourselves
+SAFETY_MS = 80            # always keep this much slack for the network/server
+MIN_BUDGET_MS = 25        # never think less than this
 DEBUG = False             # per-move print (stdout I/O can be slow on some hosts)
 MAX_DEPTH = 40            # iterative-deepening cap (time is the real limit)
 MAX_ADVERSARIES = 2       # opponents searched adversarially (others heuristic)
@@ -521,7 +521,8 @@ def move(game_state: typing.Dict) -> typing.Dict:
     if last_lat > 0:
         over = max(0.0, last_lat - _last_compute_ms[0])
         _net_overhead_ms = max(over, _net_overhead_ms * 0.8)
-    budget_ms = min(G.timeout * TIME_FRACTION,
+    frac = TIME_FRACTION if last_lat > 0 else TIME_FRACTION * 0.6  # 1st move: overhead unknown
+    budget_ms = min(G.timeout * frac,
                     G.timeout - _net_overhead_ms - SAFETY_MS)
     budget_ms = max(MIN_BUDGET_MS, budget_ms)
     deadline = t0 + budget_ms / 1000.0
