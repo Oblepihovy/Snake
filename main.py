@@ -25,7 +25,10 @@ import typing
 MOVES = ["up", "down", "left", "right"]
 
 # ---------------------------------------------------------------- tunables
-TIME_FRACTION = 0.60      # share of the game's timeout (ms) we allow ourselves
+TIME_FRACTION = 0.60      # max share of the game's timeout we allow ourselves
+SAFETY_MS = 60            # always keep this much slack for the network/server
+MIN_BUDGET_MS = 60        # never think less than this
+DEBUG = False             # per-move print (stdout I/O can be slow on some hosts)
 MAX_DEPTH = 40            # iterative-deepening cap (time is the real limit)
 MAX_ADVERSARIES = 2       # opponents searched adversarially (others heuristic)
 
@@ -40,6 +43,10 @@ LOSS = -100000
 WIN = 100000
 DRAW = -30000
 INF = 10 ** 9
+
+
+_last_compute_ms = [0.0]
+_net_overhead_ms = 0.0   # estimated round-trip overhead outside our own compute
 
 
 class _Timeout(Exception):
@@ -215,64 +222,76 @@ def _heur_move(body, health, blocked, food, G):
 
 # ---------------------------------------------------------------- evaluation
 def _voronoi(bodies, food, G):
-    """Multi-source BFS. Returns (cells owned per snake, my distance to food)."""
+    """Multi-source BFS. Returns (cells owned per snake, my distance to food).
+
+    `lock[c]` is the turn from which cell c is enterable; claimed cells get a
+    huge value so one comparison covers both "occupied" and "already visited".
+    """
     N = G.n_cells
     n = len(bodies)
     big = 10 ** 6
-    free_at = [0] * N
-    for b in bodies:
-        if b is None:
-            continue
-        L = len(b)
-        for i, c in enumerate(b):
-            fa = big if G.constrictor else L - i
-            if fa > free_at[c]:
-                free_at[c] = fa
-
-    visited = [False] * N
-    counts = [0] * n
+    lock = [0] * N
     lens = [0] * n
-    frontiers = [[] for _ in range(n)]
+    counts = [0] * n
+    frontiers = [None] * n
     for i, b in enumerate(bodies):
         if b is None:
+            frontiers[i] = ()
             continue
-        visited[b[0]] = True
-        counts[i] = 1
-        lens[i] = len(b)
-        frontiers[i] = [b[0]]
+        L = len(b)
+        lens[i] = L
+        if G.constrictor:
+            for c in b:
+                lock[c] = big
+        else:
+            for k, c in enumerate(b):
+                fa = L - k
+                if fa > lock[c]:
+                    lock[c] = fa
+    for i, b in enumerate(bodies):
+        if b is not None:
+            lock[b[0]] = big
+            counts[i] = 1
+            frontiers[i] = (b[0],)
 
     nlist = G.nlist
+    claim = [-2] * N
+    bl = [0] * N
     my_food_d = None
     d = 0
     while True:
         d += 1
-        claims = {}
+        touched = []
         for i in range(n):
+            li = lens[i]
             for c in frontiers[i]:
                 for nb in nlist[c]:
-                    if visited[nb] or free_at[nb] > d:
+                    if lock[nb] > d:
                         continue
-                    lst = claims.get(nb)
-                    if lst is None:
-                        claims[nb] = [i]
-                    elif i not in lst:
-                        lst.append(i)
-        if not claims:
+                    cl = claim[nb]
+                    if cl == -2:
+                        claim[nb] = i
+                        bl[nb] = li
+                        touched.append(nb)
+                    elif cl != i:
+                        if li > bl[nb]:
+                            claim[nb] = i
+                            bl[nb] = li
+                        elif li == bl[nb]:
+                            claim[nb] = -1
+        if not touched:
             break
-        frontiers = [[] for _ in range(n)]
-        for cell, owners in claims.items():
-            visited[cell] = True
-            if len(owners) == 1:
-                w_ = owners[0]
-            else:
-                bl = max(lens[o] for o in owners)
-                ws = [o for o in owners if lens[o] == bl]
-                w_ = ws[0] if len(ws) == 1 else -1   # tie: nobody owns it
+        nf = [[] for _ in range(n)]
+        for cell in touched:
+            lock[cell] = big
+            w_ = claim[cell]
+            claim[cell] = -2
             if w_ >= 0:
                 counts[w_] += 1
-                frontiers[w_].append(cell)
+                nf[w_].append(cell)
                 if w_ == 0 and my_food_d is None and cell in food:
                     my_food_d = d
+        frontiers = nf
     return counts, my_food_d
 
 
@@ -333,7 +352,7 @@ class _Ctx:
 
 def _node(bodies, healths, food, depth, ply, alpha, beta, ctx):
     ctx.nodes += 1
-    if (ctx.nodes & 31) == 0 and time.perf_counter() > ctx.deadline:
+    if time.perf_counter() > ctx.deadline:
         raise _Timeout()
     G = ctx.G
     if depth == 0:
@@ -350,6 +369,13 @@ def _node(bodies, healths, food, depth, ply, alpha, beta, ctx):
 
     alive_adv = [i for i in ctx.adv if bodies[i] is not None]
     lists = [(_safe_moves(bodies[i], blocked, G) or [0]) for i in alive_adv]
+    if alive_adv:
+        w = G.w
+        my_y, my_x = divmod(bodies[0][0], w)
+        for k, i in enumerate(alive_adv):
+            if len(lists[k]) > 1:
+                row = G.neigh[bodies[i][0]]
+                lists[k].sort(key=lambda d: abs(row[d] % w - my_x) + abs(row[d] // w - my_y))
     base = [0] * n
     for i in range(1, n):
         if bodies[i] is not None and i not in ctx.adv_set:
@@ -434,7 +460,13 @@ def _choose(bodies, healths, food, G, deadline):
     ctx.best_move_prev = None
 
     best_move, best_val, reached = None, None, 0
+    last_dur = 0.0
     for depth in range(1, MAX_DEPTH + 1):
+        t_start = time.perf_counter()
+        # a deeper pass costs several times the previous one; don't start it
+        # if it can't plausibly finish (saves time instead of wasting it)
+        if depth > 2 and (deadline - t_start) < last_dur * 3.0:
+            break
         ctx.best_move = None
         try:
             val = _node(bodies, healths, food, depth, 0, -INF, INF, ctx)
@@ -442,6 +474,7 @@ def _choose(bodies, healths, food, G, deadline):
             break
         if ctx.best_move is None:
             break
+        last_dur = time.perf_counter() - t_start
         best_move, best_val, reached = ctx.best_move, val, depth
         ctx.best_move_prev = best_move
         if val >= WIN - 1000 or val <= LOSS + 1000:
@@ -462,6 +495,9 @@ def info() -> typing.Dict:
 
 
 def start(game_state: typing.Dict):
+    global _net_overhead_ms
+    _net_overhead_ms = 0.0
+    _last_compute_ms[0] = 0.0
     print("GAME START")
 
 
@@ -470,10 +506,25 @@ def end(game_state: typing.Dict):
 
 
 def move(game_state: typing.Dict) -> typing.Dict:
+    global _net_overhead_ms
     t0 = time.perf_counter()
     G = _make_geo(game_state)
     bodies, healths, food = _parse(game_state, G)
-    deadline = t0 + G.timeout / 1000.0 * TIME_FRACTION
+
+    # Latency compensation: `you.latency` is what the engine measured for our
+    # previous move (compute + network). Subtract our own compute to estimate
+    # the overhead and shrink the budget accordingly.
+    try:
+        last_lat = float(game_state["you"].get("latency", 0) or 0)
+    except (TypeError, ValueError):
+        last_lat = 0.0
+    if last_lat > 0:
+        over = max(0.0, last_lat - _last_compute_ms[0])
+        _net_overhead_ms = max(over, _net_overhead_ms * 0.8)
+    budget_ms = min(G.timeout * TIME_FRACTION,
+                    G.timeout - _net_overhead_ms - SAFETY_MS)
+    budget_ms = max(MIN_BUDGET_MS, budget_ms)
+    deadline = t0 + budget_ms / 1000.0
 
     blocked = _blocked(bodies, G)
     safe = _safe_moves(bodies[0], blocked, G)
@@ -488,8 +539,11 @@ def move(game_state: typing.Dict) -> typing.Dict:
             m = _fallback(bodies, healths, food, G)
             info_s += " (fallback)"
 
-    print(f"MOVE {game_state['turn']}: {MOVES[m]} [{info_s}] "
-          f"{(time.perf_counter() - t0) * 1000:.0f}ms")
+    spent = (time.perf_counter() - t0) * 1000
+    _last_compute_ms[0] = spent
+    if DEBUG:
+        print(f"MOVE {game_state['turn']}: {MOVES[m]} [{info_s}] "
+              f"{spent:.0f}ms budget={budget_ms:.0f}ms net~{_net_overhead_ms:.0f}ms")
     return {"move": MOVES[m]}
 
 
